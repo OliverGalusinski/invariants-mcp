@@ -5,7 +5,7 @@ description = "Read-only MCP server: the domain invariants that govern a file in
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
-dependencies = ["mcp>=2.3,<3"]
+dependencies = ["mcp>=2.3,<3", "typing_extensions>=4.7; python_version < '3.12'"]
 
 [project.optional-dependencies]
 test = ["pytest>=8"]

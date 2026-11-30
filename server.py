@@ -14,14 +14,21 @@ import argparse
 import json
 import os
 import re
+import sys
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import TypedDict
 
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
+
+# Pydantic builds the tools' output schema from these TypedDicts and, before Python 3.12, only
+# accepts the typing_extensions version; with typing's, the SDK silently drops structured output.
+if sys.version_info >= (3, 12):
+    from typing import TypedDict
+else:
+    from typing_extensions import TypedDict
 
 MAPPING_REL = ".ai/rule/gate/invariants.tsv"
 INV_FILE_RE = re.compile(r"^\.ai/domain/[a-z0-9_]+/inv/INV-[A-Za-z0-9-]+\.md$")
