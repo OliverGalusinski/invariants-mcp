@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
 import pytest
 
 import server
-from server import ToolError, load_mapping
+from server import ToolError, load_mapping, resolve_in_repo
 
 
 def test_main_requires_repo_root(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
@@ -94,3 +95,35 @@ def test_malformed_mapping_line(tmp_path: Path, row: str, reason: str) -> None:
 def test_missing_mapping(tmp_path: Path) -> None:
     with pytest.raises(ToolError, match="mapping file not found"):
         load_mapping(tmp_path)
+
+
+def test_path_inside_repo(repo: Path) -> None:
+    real, rel = resolve_in_repo(repo, "src/../src/governed.ts")
+    assert rel == "src/governed.ts"
+    assert real == repo / "src/governed.ts"
+    assert resolve_in_repo(repo, str(repo / "src/governed.ts"))[1] == "src/governed.ts"
+
+
+def test_missing_file(repo: Path) -> None:
+    with pytest.raises(ToolError, match="file not found"):
+        resolve_in_repo(repo, "src/missing.ts")
+
+
+def test_directory_is_not_a_file(repo: Path) -> None:
+    with pytest.raises(ToolError, match="not a regular file"):
+        resolve_in_repo(repo, "src")
+
+
+@pytest.mark.parametrize("path", ["../outside.txt", "src/../../outside.txt", "/etc/passwd", "../missing-outside.txt"])
+def test_path_escaping_repo(repo: Path, path: str) -> None:
+    (repo.parent / "outside.txt").write_text("rpc_magic\n")
+    with pytest.raises(ToolError, match="outside the repository"):
+        resolve_in_repo(repo, path)
+
+
+def test_symlink_escaping_repo(repo: Path) -> None:
+    secret = repo.parent / "secret.ts"
+    secret.write_text("rpc_magic\n")
+    os.symlink(secret, repo / "src/link.ts")
+    with pytest.raises(ToolError, match="outside the repository \\(symlink\\)"):
+        resolve_in_repo(repo, "src/link.ts")

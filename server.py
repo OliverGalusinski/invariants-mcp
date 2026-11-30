@@ -89,6 +89,30 @@ def repo_root() -> Path:
     return Path(env).resolve()
 
 
+def resolve_in_repo(root: Path, path: str) -> tuple[Path, str]:
+    """Return (real file, repo-relative path as given) or raise; rejects `..` and symlink escapes.
+
+    Two checks: a lexical one on the normalised path (catches `../x` and absolute paths elsewhere,
+    even when the target does not exist), then one on the fully resolved path (catches a symlink
+    inside the repo that points outside it).
+    """
+    if not path or "\x00" in path:
+        raise ToolError("path is empty or contains a NUL byte")
+    candidate = Path(path) if os.path.isabs(path) else root / path
+    lexical = Path(os.path.normpath(candidate))
+    if not lexical.is_relative_to(root):
+        raise ToolError(f"path is outside the repository: {path}")
+    try:
+        real = lexical.resolve(strict=True)
+    except (FileNotFoundError, NotADirectoryError):
+        raise ToolError(f"file not found: {path}") from None
+    if not real.is_relative_to(root):
+        raise ToolError(f"path is outside the repository (symlink): {path}")
+    if not real.is_file():
+        raise ToolError(f"not a regular file: {path}")
+    return real, lexical.relative_to(root).as_posix()
+
+
 mcp = MCPServer(
     "invariants",
     instructions="Look up the binding domain invariants that govern a repository file before you change it.",
