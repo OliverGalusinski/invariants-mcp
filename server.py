@@ -12,12 +12,68 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
+from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 MAPPING_REL = ".ai/rule/gate/invariants.tsv"
+INV_FILE_RE = re.compile(r"^\.ai/domain/[a-z0-9_]+/inv/INV-[A-Za-z0-9-]+\.md$")
+INV_ID_RE = re.compile(r"^INV-[A-Za-z0-9-]+$")
+
+
+@dataclass(frozen=True)
+class Row:
+    """One mapping line: `path_re` / `content_re` are None where the table says `-` (= any)."""
+
+    id: str
+    file: str
+    path_re: re.Pattern[str] | None
+    content_re: re.Pattern[str] | None
+
+
+def parse_mapping_line(line: str, lineno: int) -> Row:
+    """Parse one tsv line; a bad line is an error, never skipped, so a lookup can't silently shrink."""
+    cols = line.rstrip("\n").split("\t")
+    if len(cols) != 4:
+        raise ToolError(f"malformed mapping entry at {MAPPING_REL}:{lineno}: expected 4 tab-separated columns, got {len(cols)}")
+    inv_id, file, path_src, content_src = cols
+    if not INV_ID_RE.match(inv_id):
+        raise ToolError(f"malformed mapping entry at {MAPPING_REL}:{lineno}: bad id {inv_id!r}")
+    if not INV_FILE_RE.match(file):
+        raise ToolError(f"malformed mapping entry at {MAPPING_REL}:{lineno}: bad invariant file {file!r}")
+    if path_src == "-" and content_src == "-":
+        raise ToolError(f"malformed mapping entry at {MAPPING_REL}:{lineno}: both patterns are '-'")
+    try:
+        path_re = None if path_src == "-" else re.compile(path_src)
+        content_re = None if content_src == "-" else re.compile(content_src)
+    except re.error as e:
+        raise ToolError(f"malformed mapping entry at {MAPPING_REL}:{lineno}: regex does not compile ({e})") from None
+    return Row(inv_id, file, path_re, content_re)
+
+
+@lru_cache(maxsize=4)
+def _load_mapping_cached(mapping: Path, _mtime_ns: int, _size: int) -> tuple[Row, ...]:
+    rows: list[Row] = []
+    with mapping.open(encoding="utf-8") as fh:
+        for lineno, line in enumerate(fh, start=1):
+            if not line.strip() or line.startswith("#"):
+                continue
+            rows.append(parse_mapping_line(line, lineno))
+    return tuple(rows)
+
+
+def load_mapping(root: Path) -> tuple[Row, ...]:
+    """All mapping rows, re-read only when the tsv changes (keyed on mtime + size)."""
+    mapping = root / MAPPING_REL
+    try:
+        st = mapping.stat()
+    except FileNotFoundError:
+        raise ToolError(f"mapping file not found: {MAPPING_REL}") from None
+    return _load_mapping_cached(mapping, st.st_mtime_ns, st.st_size)
 
 
 _root_override: Path | None = None
