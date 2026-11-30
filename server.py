@@ -11,18 +11,43 @@ no network, no writes, no subprocesses.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from typing import TypedDict
 
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
 
 MAPPING_REL = ".ai/rule/gate/invariants.tsv"
 INV_FILE_RE = re.compile(r"^\.ai/domain/[a-z0-9_]+/inv/INV-[A-Za-z0-9-]+\.md$")
 INV_ID_RE = re.compile(r"^INV-[A-Za-z0-9-]+$")
+# The hook skips keyword-only rows for these trees: docs and tooling quote table names as fixtures.
+KEYWORD_EXEMPT_RE = re.compile(r"(^|/)(\.ai|\.claude|tools|docs)/")
+MAX_CONTENT_BYTES = 2_000_000
+FRONT_RE = re.compile(r"^---\n(.*?)\n---\n", re.S)
+
+
+class Invariant(TypedDict):
+    id: str
+    domain: str
+    status: str
+    has_test: bool
+    tests: list[str]
+    related: list[str]
+    source: str
+    matched_by: list[str]
+    text: str
+
+
+class FileInvariants(TypedDict):
+    path: str
+    count: int
+    invariants: list[Invariant]
 
 
 @dataclass(frozen=True)
@@ -113,10 +138,111 @@ def resolve_in_repo(root: Path, path: str) -> tuple[Path, str]:
     return real, lexical.relative_to(root).as_posix()
 
 
+def build_invariant(root: Path, rel: str, matched_by: list[str]) -> Invariant:
+    """Front matter + body of one invariant file, read the way the mapping generator reads it."""
+    try:
+        text = (root / rel).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise ToolError(f"malformed mapping entry: invariant file missing: {rel}") from None
+    m = FRONT_RE.match(text)
+    if not m:
+        raise ToolError(f"malformed invariant file (no front matter): {rel}")
+    front = m.group(1)
+
+    def scalar(key: str) -> str:
+        hit = re.search(rf"^{key}: (.*)$", front, re.M)
+        return hit.group(1).strip() if hit else ""
+
+    def str_list(key: str) -> list[str]:
+        raw = scalar(key)
+        try:
+            value = json.loads(raw) if raw else []
+        except json.JSONDecodeError:
+            raise ToolError(f"malformed invariant file ({key} is not JSON): {rel}") from None
+        if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+            raise ToolError(f"malformed invariant file ({key} is not a list of strings): {rel}")
+        return value
+
+    body = "\n".join(ln for ln in text[m.end() :].splitlines() if not ln.startswith("<!-- Binding invariant")).strip()
+    tests = str_list("tests")
+    return Invariant(
+        id=scalar("id"),
+        domain=scalar("domain"),
+        status=scalar("status"),
+        has_test=bool(tests),
+        tests=tests,
+        related=str_list("related"),
+        source=rel,
+        matched_by=matched_by,
+        text=body,
+    )
+
+
+def invariants_for_file(root: Path, path: str) -> FileInvariants:
+    """Path rows match the repo-relative path; keyword rows match the file's current text.
+
+    The hook matches keyword rows against the text of an edit; with no edit in hand, the whole
+    file is the closest equivalent (broader: any keyword anywhere in the file counts).
+    """
+    real, rel = resolve_in_repo(root, path)
+    rows = load_mapping(root)
+    content: str | None = None
+    keyword_ok = not KEYWORD_EXEMPT_RE.search(rel)
+    hits: dict[str, tuple[str, list[str]]] = {}
+    for row in rows:
+        if row.path_re is not None and not row.path_re.search(rel):
+            continue
+        if row.content_re is not None:
+            if row.path_re is None and not keyword_ok:
+                continue
+            if content is None:
+                with real.open("rb") as fh:
+                    content = fh.read(MAX_CONTENT_BYTES).decode("utf-8", errors="replace")
+            if not row.content_re.search(content):
+                continue
+        reason = "path" if row.content_re is None else f"keyword: {row.content_re.pattern}"
+        file, reasons = hits.setdefault(row.id, (row.file, []))
+        if reason not in reasons:
+            reasons.append(reason)
+    if not hits:
+        raise ToolError(f"no invariants apply to {rel}")
+    invariants = [build_invariant(root, file, reasons) for file, reasons in hits.values()]
+    return FileInvariants(path=rel, count=len(invariants), invariants=invariants)
+
+
+def invariant_by_id(root: Path, inv_id: str) -> Invariant:
+    """One invariant by id, found through the mapping (the id must appear in it)."""
+    if not INV_ID_RE.match(inv_id):
+        raise ToolError(f"not an invariant id: {inv_id!r} (expected e.g. INV-ORDER-3)")
+    for row in load_mapping(root):
+        if row.id == inv_id:
+            return build_invariant(root, row.file, [])
+    raise ToolError(f"invariant not in mapping: {inv_id}")
+
+
+READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
+
+
 mcp = MCPServer(
     "invariants",
     instructions="Look up the binding domain invariants that govern a repository file before you change it.",
 )
+
+
+@mcp.tool(annotations=READ_ONLY)
+def get_invariants_for_file(path: str) -> FileInvariants:
+    """Domain invariants that govern a repo file (path relative to the repo root).
+
+    Same mapping the edit hook reads (.ai/rule/gate/invariants.tsv). Each result says why it
+    matched ('path' or 'keyword: <regex>') and whether a test is listed for it.
+    """
+    return invariants_for_file(repo_root(), path)
+
+
+@mcp.tool(annotations=READ_ONLY)
+def get_invariant(id: str) -> Invariant:
+    """One invariant by id, e.g. INV-ORDER-3: its text, domain, status and listed tests."""
+    return invariant_by_id(repo_root(), id)
 
 
 def main(argv: list[str] | None = None) -> None:

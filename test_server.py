@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 from pathlib import Path
 
 import pytest
+from mcp import Client
 
 import server
-from server import ToolError, load_mapping, resolve_in_repo
+from server import ToolError, invariant_by_id, invariants_for_file, load_mapping, resolve_in_repo
 
 
 def test_main_requires_repo_root(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
@@ -127,3 +129,64 @@ def test_symlink_escaping_repo(repo: Path) -> None:
     os.symlink(secret, repo / "src/link.ts")
     with pytest.raises(ToolError, match="outside the repository \\(symlink\\)"):
         resolve_in_repo(repo, "src/link.ts")
+
+
+def test_governed_file_by_path(repo: Path) -> None:
+    result = invariants_for_file(repo, "src/governed.ts")
+    assert result["count"] == 1
+    inv = result["invariants"][0]
+    assert inv["id"] == "INV-DEMO-1"
+    assert inv["domain"] == "demo"
+    assert inv["has_test"] is True
+    assert inv["matched_by"] == ["path"]
+    assert "Volume is weight times reps." in inv["text"]
+    assert "<!-- Binding invariant" not in inv["text"]
+
+
+def test_governed_file_by_keyword(repo: Path) -> None:
+    result = invariants_for_file(repo, "src/calls_rpc.ts")
+    assert result["invariants"][0]["matched_by"] == ["keyword: rpc_magic"]
+
+
+def test_keyword_rows_skip_tooling_paths(repo: Path) -> None:
+    (repo / "tools").mkdir()
+    (repo / "tools/fixture.ts").write_text("rpc_magic\n")
+    with pytest.raises(ToolError, match="no invariants apply"):
+        invariants_for_file(repo, "tools/fixture.ts")
+
+
+def test_ungoverned_file(repo: Path) -> None:
+    with pytest.raises(ToolError, match="no invariants apply to src/plain.ts"):
+        invariants_for_file(repo, "src/plain.ts")
+
+
+def test_escape_is_rejected_before_lookup(repo: Path) -> None:
+    with pytest.raises(ToolError, match="outside the repository"):
+        invariants_for_file(repo, "../outside.txt")
+
+
+def test_get_invariant(repo: Path) -> None:
+    assert invariant_by_id(repo, "INV-DEMO-1")["tests"] == ["src/__tests__/governed.test.ts"]
+    with pytest.raises(ToolError, match="not an invariant id"):
+        invariant_by_id(repo, "../INV-DEMO-1")
+    with pytest.raises(ToolError, match="not in mapping"):
+        invariant_by_id(repo, "INV-DEMO-2")
+
+
+def test_over_mcp_protocol(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """End to end through an in-process MCP client: discovery, a structured result, an error result."""
+    monkeypatch.setenv("INVARIANTS_REPO_ROOT", str(repo))
+
+    async def run() -> None:
+        async with Client(server.mcp) as client:
+            tools = {t.name: t for t in (await client.list_tools()).tools}
+            assert set(tools) == {"get_invariants_for_file", "get_invariant"}
+            assert tools["get_invariants_for_file"].annotations.read_only_hint is True
+            ok = await client.call_tool("get_invariants_for_file", {"path": "src/governed.ts"})
+            assert ok.is_error is False
+            assert ok.structured_content["invariants"][0]["id"] == "INV-DEMO-1"
+            bad = await client.call_tool("get_invariants_for_file", {"path": "../x"})
+            assert bad.is_error is True
+            assert "outside the repository" in bad.content[0].text
+
+    asyncio.run(run())
